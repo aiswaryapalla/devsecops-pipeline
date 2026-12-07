@@ -2,9 +2,17 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import security_gate as gate  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_real_step_summary(monkeypatch):
+    """Keep the fake findings in these tests out of the real Actions run summary."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
 
 
 def sarif(tool, results, rules=None):
