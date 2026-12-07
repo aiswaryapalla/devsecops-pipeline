@@ -1,0 +1,168 @@
+name: security-pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      gate_mode:
+        description: "audit reports findings; enforce fails the build"
+        type: choice
+        options: [audit, enforce]
+        default: audit
+      block_on:
+        description: "Lowest severity that blocks in enforce mode"
+        type: choice
+        options: [critical, high, medium, low]
+        default: high
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: notes-api:${{ github.sha }}
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install flask pytest
+      - name: Gate logic and exploit proofs
+        run: python -m pytest -v tests
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    container: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - run: semgrep scan --config p/python --config p/flask --config p/owasp-top-ten --sarif --output semgrep.sarif app
+      - uses: actions/upload-artifact@v4
+        with: { name: sarif-semgrep, path: semgrep.sarif }
+
+  secrets:
+    name: Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Install Gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz \
+            | tar -xz gitleaks
+      - name: Scan full git history
+        run: ./gitleaks detect --source . --report-format sarif --report-path gitleaks.sarif --exit-code 0
+      - uses: actions/upload-artifact@v4
+        with: { name: sarif-gitleaks, path: gitleaks.sarif }
+
+  sca:
+    name: Dependencies and image (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan Python dependencies
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: app
+          scanners: vuln
+          format: sarif
+          output: trivy-deps.sarif
+      - name: Build image
+        run: docker build -t "$IMAGE" app
+      - name: Scan container image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH
+      - uses: actions/upload-artifact@v4
+        with: { name: sarif-trivy, path: "trivy-*.sarif" }
+
+  iac:
+    name: IaC and Dockerfile (Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install checkov
+      - name: Scan Terraform and Dockerfile
+        run: |
+          checkov -d . --framework terraform dockerfile -o sarif --output-file-path out --soft-fail --quiet
+          mv out/results_sarif.sarif checkov.sarif
+      - uses: actions/upload-artifact@v4
+        with: { name: sarif-checkov, path: checkov.sarif }
+
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the app
+        run: |
+          docker build -t "$IMAGE" app
+          docker run -d --name notes -p 5000:5000 "$IMAGE"
+          for i in $(seq 1 30); do curl -fs http://localhost:5000/health && break; sleep 1; done
+      - name: ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: http://localhost:5000
+          allow_issue_writing: false
+          fail_action: false
+          cmd_options: "-a"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: zap-report, path: "report_*.*" }
+
+  security-gate:
+    name: Security gate
+    needs: [unit-tests, sast, secrets, sca, iac, dast]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: sarif-*, path: results, merge-multiple: true }
+      # One upload per file: code scanning rejects two runs of the same tool in one upload
+      - name: Code scanning - Semgrep
+        if: hashFiles('results/semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with: { sarif_file: results/semgrep.sarif, category: semgrep }
+      - name: Code scanning - Gitleaks
+        if: hashFiles('results/gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with: { sarif_file: results/gitleaks.sarif, category: gitleaks }
+      - name: Code scanning - Trivy dependencies
+        if: hashFiles('results/trivy-deps.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with: { sarif_file: results/trivy-deps.sarif, category: trivy-deps }
+      - name: Code scanning - Trivy image
+        if: hashFiles('results/trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with: { sarif_file: results/trivy-image.sarif, category: trivy-image }
+      - name: Code scanning - Checkov
+        if: hashFiles('results/checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with: { sarif_file: results/checkov.sarif, category: checkov }
+      - name: Apply policy
+        run: |
+          shopt -s nullglob
+          python scripts/security_gate.py results/*.sarif \
+            --mode "${{ inputs.gate_mode || 'audit' }}" \
+            --block-on "${{ inputs.block_on || 'high' }}"
