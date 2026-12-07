@@ -27,8 +27,8 @@ jobs:
   unit-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install flask pytest
@@ -40,16 +40,16 @@ jobs:
     runs-on: ubuntu-latest
     container: semgrep/semgrep
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: semgrep scan --config p/python --config p/flask --config p/owasp-top-ten --sarif --output semgrep.sarif app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: sarif-semgrep, path: semgrep.sarif }
 
   secrets:
     name: Secrets (Gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
       - name: Install Gitleaks
         run: |
@@ -57,16 +57,16 @@ jobs:
             | tar -xz gitleaks
       - name: Scan full git history
         run: ./gitleaks detect --source . --report-format sarif --report-path gitleaks.sarif --exit-code 0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: sarif-gitleaks, path: gitleaks.sarif }
 
   sca:
     name: Dependencies and image (Trivy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Scan Python dependencies
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: app
@@ -76,21 +76,21 @@ jobs:
       - name: Build image
         run: docker build -t "$IMAGE" app
       - name: Scan container image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
           format: sarif
           output: trivy-image.sarif
           severity: CRITICAL,HIGH
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: sarif-trivy, path: "trivy-*.sarif" }
 
   iac:
     name: IaC and Dockerfile (Checkov)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install checkov
@@ -98,14 +98,14 @@ jobs:
         run: |
           checkov -d . --framework terraform dockerfile -o sarif --output-file-path out --soft-fail --quiet
           mv out/results_sarif.sarif checkov.sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: sarif-checkov, path: checkov.sarif }
 
   dast:
     name: DAST (OWASP ZAP baseline)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Start the app
         run: |
           docker build -t "$IMAGE" app
@@ -118,7 +118,7 @@ jobs:
           allow_issue_writing: false
           fail_action: false
           cmd_options: "-a"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with: { name: zap-report, path: "report_*.*" }
 
@@ -131,33 +131,33 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with: { pattern: sarif-*, path: results, merge-multiple: true }
       # One upload per file: code scanning rejects two runs of the same tool in one upload
       - name: Code scanning - Semgrep
         if: hashFiles('results/semgrep.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with: { sarif_file: results/semgrep.sarif, category: semgrep }
       - name: Code scanning - Gitleaks
         if: hashFiles('results/gitleaks.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with: { sarif_file: results/gitleaks.sarif, category: gitleaks }
       - name: Code scanning - Trivy dependencies
         if: hashFiles('results/trivy-deps.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with: { sarif_file: results/trivy-deps.sarif, category: trivy-deps }
       - name: Code scanning - Trivy image
         if: hashFiles('results/trivy-image.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with: { sarif_file: results/trivy-image.sarif, category: trivy-image }
       - name: Code scanning - Checkov
         if: hashFiles('results/checkov.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with: { sarif_file: results/checkov.sarif, category: checkov }
       - name: Apply policy
